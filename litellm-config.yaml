@@ -1,0 +1,27 @@
+# LiteLLM 网关配置
+#
+# 被 docker-compose.yml 的 litellm 服务以只读方式挂载到 /app/config.yaml。
+#
+# 重要约定（与 docs/architecture/langfuse-litellm-nacos.md 一致）：
+#   1. 模型流量只走本网关，应用侧用 LITELLM_BASE_URL + virtual key 调用，
+#      不直连厂商、不持有 master key；
+#   2. 这里不配置 Langfuse 回调（不带 LANGFUSE_PUBLIC_KEY/SECRET_KEY），
+#      trace 由应用侧 LangGraph callback 统一上报，避免同一次调用双报；
+#   3. 上游真实密钥通过 os.environ/ 从环境变量读取，不落配置文件。
+
+router_settings:
+  optional_pre_call_checks:
+    - session_affinity
+
+model_list:
+  # 示例条目：应用侧请求 model="cdrama-chat" 即路由到下面这个上游。
+  # 换上游只改这里，应用代码不动。OPENAI_API_KEY / OPENAI_BASE_URL 来自 .env。
+  - model_name: cdrama-chat
+    litellm_params:
+      model: openai/${OPENAI_DEFAULT_MODEL}
+      api_base: os.environ/OPENAI_BASE_URL
+      api_key: os.environ/OPENAI_API_KEY
+
+general_settings:
+  # 不给网关开 Langfuse 上报（见文件头第 2 条）
+  disable_spend_logs: false

@@ -1,0 +1,405 @@
+# =============================================================================
+# 漫剧生成平台 · 本地基础设施编排
+# MinIO / Langfuse / LiteLLM / Nacos / 业务 PostgreSQL / OpenSandbox
+#
+# 一键启动：make docker
+#   = infra/scripts/init-env.ps1（首次补齐 .env 并生成开发密钥）
+#   + docker compose up -d
+#
+# 本文件只编排「基础设施」。应用进程（gateway 8000 / orchestrator 8001 /
+# web 5173）在宿主机由 make dev 启动，通过 localhost 访问下列端口。
+#
+# 宿主机端口分配（改端口要同步改 .env 与 .env.example 的注释）：
+#   3000  Langfuse Web          → LANGFUSE_BASE_URL
+#   4000  LiteLLM 网关          → LITELLM_BASE_URL / OPENAI_BASE_URL
+#   5432  业务 PostgreSQL       → DATABASE_URL / POSTGRES_PORT
+#   8080  Nacos 控制台
+#   8848  Nacos HTTP API        → NACOS_SERVER_ADDRESS
+#   9848  Nacos gRPC
+#   9002  业务 MinIO S3 API     → MINIO_ENDPOINT / MINIO_PUBLIC_ENDPOINT
+#   9003  业务 MinIO 控制台
+#   8090  OpenSandbox Server
+#   9000/9001 已被 Langfuse 自带的 minio 占用，业务 MinIO 用 9002/9003 避让，
+#             这不是笔误，不要改回 9000。
+#
+# 注意：项目名固定为 deal-pilot。它决定数据卷前缀（deal-pilot_*），
+#       改名等于换一套全新的空卷 = 丢失 Langfuse 历史、LiteLLM 虚拟密钥、Nacos 配置。
+# =============================================================================
+
+name: deal-pilot
+
+# 所有服务的公共默认值：日志轮转（防止容器日志把磁盘写满）+ 统一网络。
+# 各服务用 `<<: *svc` 继承，需要覆盖时在下面显式写同名字段即可。
+x-svc: &svc
+  restart: always
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  networks:
+    - cdrama
+
+services:
+  # ==========================================================================
+  # Langfuse —— LLM 观测。一次漫剧生成任务 = 一个 trace。
+  # 自带 Postgres / ClickHouse / Redis / MinIO，与业务库完全隔离：
+  #   不要把 DATABASE_URL 指到 langfuse-postgres，也不要把业务数据写进它的库。
+  # ==========================================================================
+  langfuse-worker:
+    <<: *svc
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    depends_on: &langfuse-depends-on
+      langfuse-postgres:
+        condition: service_healthy
+      langfuse-minio:
+        condition: service_healthy
+      langfuse-redis:
+        condition: service_healthy
+      langfuse-clickhouse:
+        condition: service_healthy
+    environment: &langfuse-env
+      # 登录回调地址，必须与浏览器实际访问的地址一致，否则登录后会跳回白屏
+      NEXTAUTH_URL: ${LANGFUSE_BASE_URL:-http://localhost:3000}
+      # 会话签名密钥。缺失时 web 端登录会失败；生产必须换成随机值
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-dev-only-nextauth-secret-change-me}
+      DATABASE_URL: postgresql://root:${LANGFUSE_POSTGRES_PASSWORD:-123456}@langfuse-postgres:5432/postgres
+      # SALT 参与 API Key 哈希、ENCRYPTION_KEY 加密已存密钥：
+      # 二者一旦有数据就**不可更改**，改了等于历史 trace 与项目密钥全部失效。
+      SALT: "${LANGFUSE_SALT:-RVuAZ+bRLoevuDIkTEBVh4+1PwyqzMqdJX/JkpoakJc=}"
+      ENCRYPTION_KEY: "${LANGFUSE_ENCRYPTION_KEY:-44ad9d6e24f2a9767db8e26b8de1234a0b755f3f22d4c67a5a5e139029a6cc17}"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
+      CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+      CLICKHOUSE_USER: root
+      CLICKHOUSE_PASSWORD: "${LANGFUSE_CLICKHOUSE_PASSWORD:-123456}"
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      # 事件 / 媒体 / 批量导出都落在 langfuse 自带的 minio，与业务产物桶互不相干
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: root
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: "${LANGFUSE_MINIO_PASSWORD:-12345678}"
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: root
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: "${LANGFUSE_MINIO_PASSWORD:-12345678}"
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_BATCH_EXPORT_ENABLED: "true"
+      LANGFUSE_S3_BATCH_EXPORT_BUCKET: langfuse
+      LANGFUSE_S3_BATCH_EXPORT_REGION: auto
+      LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: http://langfuse-minio:9000
+      LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: http://localhost:9000
+      LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: root
+      LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: "${LANGFUSE_MINIO_PASSWORD:-12345678}"
+      LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: "true"
+      REDIS_HOST: langfuse-redis
+      REDIS_PORT: 6379
+      TZ: Asia/Shanghai
+      # 事务邮件：成员邀请、密码重置、批量导出完成通知（可选）
+      SMTP_CONNECTION_URL: ${LANGFUSE_SMTP_CONNECTION_URL:-}
+      EMAIL_FROM_ADDRESS: ${LANGFUSE_EMAIL_FROM_ADDRESS:-}
+      # Ask AI：复用项目现有的 OpenAI 兼容配置（指向 LiteLLM 网关）
+      LANGFUSE_AI_PROVIDER: openai
+      LANGFUSE_AI_MODEL: ${LANGFUSE_OPENAI_DEFAULT_MODEL:-}
+      LANGFUSE_AI_SMALL_MODEL: ${LANGFUSE_OPENAI_DEFAULT_MODEL:-}
+      LANGFUSE_AI_API_KEY: ${LANGFUSE_OPENAI_API_KEY:-}
+      LANGFUSE_AI_BASE_URL: ${LANGFUSE_OPENAI_BASE_URL:-}
+      # 回调白名单：容器内需要访问宿主机时用
+      LANGFUSE_WEBHOOK_WHITELISTED_HOST: ${LANGFUSE_WEBHOOK_WHITELISTED_HOST:-host.docker.internal}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  langfuse-web:
+    <<: *svc
+    image: docker.langfuse.com/langfuse/langfuse:4
+    depends_on: *langfuse-depends-on
+    ports:
+      - "${LANGFUSE_PORT:-3000}:3000"
+    environment:
+      <<: *langfuse-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  langfuse-clickhouse:
+    <<: *svc
+    image: docker.io/clickhouse/clickhouse-server:25.12
+    # clickhouse 官方建议以 uid/gid 101 运行，删掉也能跑，保留即可
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: root
+      CLICKHOUSE_PASSWORD: "${LANGFUSE_CLICKHOUSE_PASSWORD:-123456}"
+      TZ: Asia/Shanghai
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+
+  # Langfuse 专用对象存储（存事件与 trace 媒体）。业务产物**不**放这里。
+  langfuse-minio:
+    <<: *svc
+    image: cgr.dev/chainguard/minio
+    entrypoint: sh
+    # 先建出 langfuse 桶再起服务；这是 langfuse 官方的启动方式
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: root
+      MINIO_ROOT_PASSWORD: "${LANGFUSE_MINIO_PASSWORD:-12345678}"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - langfuse_minio_data:/data
+    healthcheck:
+      # chainguard 镜像自带 mc，但没有 curl；用 mc 自身探活
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+  langfuse-redis:
+    <<: *svc
+    image: docker.io/redis:7
+    volumes:
+      - langfuse_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  # 专为 Langfuse 使用的 postgres，与业务库隔离；不对外暴露端口
+  langfuse-postgres:
+    <<: *svc
+    image: docker.io/postgres:17
+    environment:
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: "${LANGFUSE_POSTGRES_PASSWORD:-123456}"
+      POSTGRES_DB: postgres
+      TZ: Asia/Shanghai
+      PGTZ: Asia/Shanghai
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U root -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # ==========================================================================
+  # LiteLLM —— 自建模型网关。应用只调这里，不直连厂商。
+  # 应用侧使用 virtual key（LITELLM_VIRTUAL_KEY），master key 只在运维侧使用。
+  # ==========================================================================
+  litellm:
+    <<: *svc
+    image: litellm/litellm-database:v1.101.0
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "${LITELLM_PORT:-4000}:4000"
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    environment:
+      # master key 用于签发/吊销 virtual key，不要在应用代码里使用
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-d09e0b617046b7d70e5b25ae2da70a5c1154ac2f4d89ad8a1a77447edb77e3b9}
+      # 加盐存储上游密钥，一旦有数据不可更改
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:-9374353240238ada8024ec6cc7d8599cb755ec837a60f7d3958c62be877a8032}
+      UI_USERNAME: ${LITELLM_UI_USERNAME:-admin}
+      UI_PASSWORD: ${LITELLM_UI_PASSWORD:-123456}
+      DATABASE_URL: postgresql://root:${LITELLM_POSTGRES_PASSWORD:-123456}@litellm_postgres:5432/postgres
+      STORE_MODEL_IN_DB: "True"
+      STORE_PROMPTS_IN_SPEND_LOGS: "True"
+      # 网关侧**故意不配** LANGFUSE_PUBLIC_KEY/SECRET_KEY：
+      # 追踪由应用侧统一上报，避免同一次调用被记两条 trace。
+      # 网关这里只保留 spend log，需要时再开双写（要先解决 trace 合并）。
+      LANGFUSE_TRACING_ENVIRONMENT: gateway
+      OTEL_ENVIRONMENT_NAME: gateway
+      REDIS_HOST: litellm_redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      TZ: Asia/Shanghai
+    depends_on:
+      litellm_postgres:
+        condition: service_healthy
+      litellm_redis:
+        condition: service_healthy
+    healthcheck:
+      # 探活接口不校验鉴权，容器内只有 python3，用标准库发请求
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  litellm_postgres:
+    <<: *svc
+    image: docker.io/postgres:17
+    environment:
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: "${LITELLM_POSTGRES_PASSWORD:-123456}"
+      POSTGRES_DB: postgres
+      TZ: Asia/Shanghai
+      PGTZ: Asia/Shanghai
+    volumes:
+      - litellm_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U root -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  litellm_redis:
+    <<: *svc
+    image: docker.io/redis:7
+    volumes:
+      - litellm_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  # ==========================================================================
+  # 业务 PostgreSQL —— 业务数据（任务、剧本、分镜、产物元数据等）唯一落库位置。
+  # 与 langfuse-postgres / litellm_postgres 相互独立：三个实例，互不复用。
+  # ==========================================================================
+  postgres:
+    <<: *svc
+    image: docker.io/postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cdrama}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cdrama}
+      POSTGRES_DB: ${POSTGRES_DB:-cdrama}
+      TZ: Asia/Shanghai
+      PGTZ: Asia/Shanghai
+    ports:
+      # 只绑回环：应用在宿主机上跑，不需要对整个局域网开放数据库
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cdrama} -d ${POSTGRES_DB:-cdrama}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # ==========================================================================
+  # Nacos —— MCP / Tool / Prompt 的唯一事实源（Langfuse 的 prompt management 不启用）
+  # ==========================================================================
+  nacos:
+    <<: *svc
+    image: nacos/nacos-server:v3.2.4-slim
+    environment:
+      MODE: standalone
+      FUNCTION_MODE: all
+      NACOS_AUTH_ENABLE: "true"
+      # 鉴权令牌，要求原文 Base64 且解码后 ≥32 字节
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:-RiVYR9ZY5TKK7gg6089izg65CfwNN3v9h8zemw0OgvnRJsR2CINORJ5FTTpuOYrL}
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-serverIdentity}
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-a820b4504731b71773ba2e711eb09496e8456ea4321c7856}
+      JVM_XMS: 512m
+      JVM_XMX: 512m
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:8080:8080" # 控制台
+      - "127.0.0.1:8848:8848" # HTTP 客户端 API
+      - "127.0.0.1:9848:9848" # gRPC 客户端通信
+    volumes:
+      - nacos_data:/home/nacos/data
+      - nacos_logs:/home/nacos/logs
+    # 不设 healthcheck：nacos-server:slim 里 curl/wget 不一定存在，
+    # 用不存在的探活命令会让容器永久 unhealthy，反而干扰 depends_on。
+    # 可用性用 make docker-check 从宿主机探测 8848 确认。
+
+  # ==========================================================================
+  # OpenSandbox —— 代码执行沙箱
+  # ==========================================================================
+  opensandbox-server:
+    <<: *svc
+    image: docker.io/opensandbox/server:release-1.1.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+      # 这里用 :? 是刻意的：缺这个 key 时宁可启动失败，也不要带默认口令起来。
+      # 该容器挂了宿主机 docker.sock，默认口令等于把整台机器的容器控制权交出去。
+      OPENSANDBOX_SERVER_API_KEY: ${OPEN_SANDBOX_API_KEY:?请先在 .env 设置 OPEN_SANDBOX_API_KEY（make env 会自动生成）}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./opensandbox_config.toml:/etc/opensandbox/config.toml:ro
+      - opensandbox_server_data:/root/.opensandbox
+
+  # ==========================================================================
+  # 业务 MinIO —— 漫剧生产产物（剧本 / 分镜图 / 配音 / 成片）唯一存储
+  # 桶保持私有，前端只能通过后端签发的预签名 URL 或网关代理下载。
+  # ==========================================================================
+  shared-minio:
+    <<: *svc
+    image: cgr.dev/chainguard/minio
+    entrypoint: sh
+    command: -c 'minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      # 与 .env 的 MINIO_ACCESS_KEY / MINIO_SECRET_KEY 必须一致，否则应用侧上传会 403
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-root}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-12345678}
+      # 控制台跳转地址；端口改成 9003 是因为容器内 9001 映射到了宿主机 9003
+      MINIO_BROWSER_REDIRECT_URL: http://localhost:9003
+    ports:
+      - "9002:9000" # S3 API（MINIO_ENDPOINT / MINIO_PUBLIC_ENDPOINT）
+      - "9003:9001" # 管理控制台
+    volumes:
+      - shared_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+  # 一次性初始化：建产物桶并显式设为私有（bucket 不存在时应用上传会 NoSuchBucket）
+  minio-init:
+    <<: *svc
+    image: cgr.dev/chainguard/minio
+    restart: "no"
+    depends_on:
+      shared-minio:
+        condition: service_healthy
+    entrypoint: sh
+    environment:
+      MC_CONFIG_DIR: /tmp/.mc
+      MC_HOST_local: http://${MINIO_ACCESS_KEY:-root}:${MINIO_SECRET_KEY:-12345678}@shared-minio:9000
+      MINIO_BUCKET_ARTIFACTS: ${MINIO_BUCKET_ARTIFACTS:-cdrama-artifacts}
+    command: -c 'set -e; mc mb --ignore-existing "local/$$MINIO_BUCKET_ARTIFACTS"; mc anonymous set none "local/$$MINIO_BUCKET_ARTIFACTS"; echo "[minio-init] bucket $$MINIO_BUCKET_ARTIFACTS ready (private)"'
+
+volumes:
+  langfuse_clickhouse_data:
+  langfuse_clickhouse_logs:
+  langfuse_minio_data:
+  langfuse_redis_data:
+  langfuse_postgres_data:
+  litellm_postgres_data:
+  litellm_redis_data:
+  nacos_data:
+  nacos_logs:
+  opensandbox_server_data:
+  shared_minio_data:
+  postgres_data:
+
+networks:
+  cdrama:
+    name: cdrama-net
+    driver: bridge
