@@ -7,7 +7,18 @@ dependencies = [
     "cdrama-common",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
+    # --- 认证 ---
+    "argon2-cffi>=23.1",          # 口令哈希（argon2id），steps.md A10 指定
+    "pyjwt>=2.9",                 # access token 签发与校验
+    "email-validator>=2.2",       # pydantic EmailStr 依赖
+    # --- 持久化 ---
+    "sqlalchemy[asyncio]>=2.0.36",  # 仓储实现，steps.md C10 指定
+    "asyncpg>=0.30",                # PostgreSQL 异步驱动
+    "alembic>=1.14",                # 迁移，steps.md A09 指定
 ]
+
+[project.optional-dependencies]
+# 说明：当前依赖全量安装即可；后续若拆分「只读服务不装 DB 驱动」再加 extra。
 
 [tool.uv.sources]
 cdrama-common = { workspace = true }

@@ -1,16 +1,19 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { BrowserRouter } from "react-router-dom";
 
-import App from "./App";
-import "./index.css";
+import { App } from "./App";
+import "./styles.css";
 
 const container = document.getElementById("root");
-if (!container) {
-  throw new Error("#root 容器缺失：检查 index.html");
+if (container === null) {
+  throw new Error("找不到 #root 挂载点，检查 index.html");
 }
 
 createRoot(container).render(
   <StrictMode>
-    <App />
+    <BrowserRouter>
+      <App />
+    </BrowserRouter>
   </StrictMode>,
 );
